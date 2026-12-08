@@ -21,6 +21,7 @@ AgentBridge 在 Unity 侧监听一个指令文件、回写一个结果文件（�
 """
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import re
@@ -241,6 +242,7 @@ ERROR_CODES = {
     "ZB-CLI-005": ("recipe 步骤编号越界", "检查 --from / --only 的值是否超过步骤总数"),
     "ZB-CLI-006": ("找不到日志文件", "用 --path 指定 Editor.log 的实际位置"),
     "ZB-CLI-007": ("子命令失败", "见 message；unblock 只支持 Windows"),
+    "ZB-CLI-008": ("Android 命令参数无效", "检查应用 ID、通道名及 --payload 指定的 JSON 对象"),
 
     # ---- 桥链路 ----
     "ZB-BRIDGE-001": ("Unity 没响应（超时）", "1) 看屏幕有没有原生弹窗（bridge.py unblock） 2) send frame 量循环 3) send compile_status 看编译 4) 编辑器是否失焦"),
@@ -248,6 +250,7 @@ ERROR_CODES = {
     "ZB-BRIDGE-003": ("Unity 处于播放模式", "新程序集不会换到正在运行的代码上：先 `send stop`，再驱动"),
     "ZB-BRIDGE-004": ("桥不支持该能力", "Unity 侧 AgentBridge.cs / TestActions.cs 版本偏旧，需要更新后重新编译"),
     "ZB-BRIDGE-005": ("检测到 Unity 模态对话框", "已自动尝试关闭；没关掉就手动点掉，再重发"),
+    "ZB-BRIDGE-006": ("Android 运行时通道失败", "检查设备授权、开发包应用 ID、通道名和客户端运行状态"),
 
     # ---- action 执行 ----
     "ZB-ACT-001": ("找不到类型", "类名写错，或该类型所在的程序集没被加载；用 list_actions / probe 核对"),
@@ -717,7 +720,14 @@ def cmd_send(bridge, args):
         blocked = guard_before_drive(bridge)
         if blocked:
             die(blocked, error_code="ZB-BRIDGE-002")
-    result = bridge.send(args.action, parse_arg_pairs(args.arg), timeout=args.timeout)
+    action_args = {}
+    if getattr(args, "args_file", None):
+        with open(args.args_file, encoding="utf-8-sig") as source:
+            action_args = json.load(source)
+        if not isinstance(action_args, dict):
+            die("--args-file must contain a JSON object", error_code="ZB-CLI-001")
+    action_args.update(parse_arg_pairs(args.arg))
+    result = bridge.send(args.action, action_args, timeout=args.timeout)
     if result is None:
         die("超时，没收到结果", error_code="ZB-BRIDGE-001")
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -728,7 +738,40 @@ def cmd_send(bridge, args):
             info("失败原因 [%s] %s" % (code, title))
         if hint:
             info("  -> " + hint)
-    return 0 if result.get("ok") else 1
+    chain_failed = args.action == "reflect_chain" and isinstance(result.get("state"), dict) and result["state"].get("ok") is False
+    return 0 if result.get("ok") and not chain_failed else 1
+
+
+def cmd_chain(bridge, args):
+    blocked = guard_before_drive(bridge)
+    if blocked:
+        die(blocked, error_code="ZB-BRIDGE-002")
+    with open(args.file, encoding="utf-8-sig") as source:
+        request = json.load(source)
+    if not isinstance(request, dict) or not isinstance(request.get("steps"), list):
+        die("chain file must contain an object with a steps array", error_code="ZB-CLI-001")
+    response = bridge.send("reflect_chain_start", {"request": request}, timeout=args.timeout)
+    if not response or not response.get("ok"):
+        print(json.dumps(response, ensure_ascii=False, indent=2))
+        return 1
+    job_id = response.get("state", {}).get("jobId")
+    if not job_id:
+        print(json.dumps(response, ensure_ascii=False, indent=2))
+        return 1
+    deadline = time.monotonic() + args.timeout
+    while time.monotonic() < deadline:
+        response = bridge.send("reflect_chain_status", {"id": job_id}, timeout=min(bridge.timeout, max(1, deadline - time.monotonic())), record=False, quiet=True)
+        if not response or not response.get("ok"):
+            print(json.dumps(response, ensure_ascii=False, indent=2))
+            return 1
+        status = response.get("state", {}).get("status")
+        if status in ("completed", "failed"):
+            print(json.dumps(response, ensure_ascii=False, indent=2))
+            return 0 if status == "completed" else 1
+        time.sleep(0.25)
+    cancelled = bridge.send("reflect_chain_cancel", {"id": job_id}, timeout=5, record=False, quiet=True)
+    print(json.dumps({"ok": False, "jobId": job_id, "error": "chain polling timed out", "cancel": cancelled}, ensure_ascii=False))
+    return 1
 
 
 def cmd_compile(bridge, args):
@@ -850,6 +893,7 @@ def cmd_unblock(_bridge, args):
 COMMANDS = {
     "actions": (cmd_actions, True),
     "send": (cmd_send, True),
+    "chain": (cmd_chain, True),
     "compile": (cmd_compile, True),
     "wait": (cmd_wait, True),
     "recipe": (None, True),          # recipe 有自己的二级分发，见 main()
@@ -1135,10 +1179,59 @@ def guard_before_drive(bridge, log_path=None):
 # 命令行
 # ─────────────────────────────────────────────────────────────────────
 
+def cmd_device(args):
+    from android_bridge import AndroidBridge, AndroidBridgeError
+
+    try:
+        bridge = AndroidBridge(args.adb, args.serial, args.package, args.channel)
+        fields = None
+        if args.payload:
+            with open(args.payload, encoding="utf-8-sig") as source:
+                fields = json.load(source)
+            if not isinstance(fields, dict):
+                raise ValueError("Payload must be a JSON object")
+        with bridge.reserve():
+            if args.enable or args.action == "enable":
+                bridge.enable()
+            if args.action == "enable":
+                result = {"ok": True, "action": "enable"}
+            else:
+                with bridge.events() if args.events else nullcontext(None) as events:
+                    result = bridge.send(args.action, fields, args.timeout, event_stream=events)
+    except (OSError, ValueError) as exc:
+        result = {"ok": False, "code": "ZB-CLI-008", "error": str(exc)}
+    except AndroidBridgeError as exc:
+        result = {"ok": False, "code": "ZB-BRIDGE-006", "error": str(exc)}
+    emit_json(annotate(result))
+    return 0 if result.get("ok") else 1
+
+
+def cmd_device_wait(args):
+    from android_bridge import AndroidBridge, AndroidBridgeError
+
+    try:
+        bridge = AndroidBridge(args.adb, args.serial, args.package, args.channel)
+        with bridge.events() as events:
+            event = events.wait_for(
+                lambda item: item.get("session") == args.session and
+                item.get("sequence", 0) > args.after_sequence and
+                (not args.type or item.get("type") == args.type) and
+                (not args.state or item.get("state") == args.state) and
+                (not args.login_state or item.get("loginState") == args.login_state) and
+                (not args.target or item.get("target") == args.target), args.timeout)
+        result = {"ok": True, "event": event}
+    except (OSError, ValueError) as exc:
+        result = {"ok": False, "code": "ZB-CLI-008", "error": str(exc)}
+    except AndroidBridgeError as exc:
+        result = {"ok": False, "code": "ZB-BRIDGE-006", "error": str(exc)}
+    emit_json(annotate(result))
+    return 0 if result.get("ok") else 1
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="bridge.py",
-        description="驱动 Unity 编辑器里的 AgentBridge",
+        description="驱动 Unity 编辑器和 Android 开发包里的 AgentBridge",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__)
     p.add_argument("--project", default=os.environ.get(ENV_PROJECT),
@@ -1154,15 +1247,42 @@ def build_parser():
 
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    dp = sub.add_parser("device", help="通过 USB 调用正在运行的 Android 开发包")
+    dp.add_argument("--adb", default="adb", help="ADB 可执行文件")
+    dp.add_argument("--serial", required=True, help="指定 ADB 设备序列号")
+    dp.add_argument("--package", required=True, help="开发包的应用 ID")
+    dp.add_argument("--channel", default="agentbridge", help="应用私有通道名")
+    dp.add_argument("--enable", action="store_true", help="写入通道启用标记")
+    dp.add_argument("--events", action="store_true", help="等待游戏主动回传结果事件")
+    dp.add_argument("--payload", help="传给 Player 的 JSON 对象文件")
+    dp.add_argument("action", help="Player 注册的动作，例如 describe 或 plan")
+
+    ep = sub.add_parser("device-wait", help="等待 Android 开发包主动发出的事件")
+    ep.add_argument("--adb", default="adb", help="ADB 可执行文件")
+    ep.add_argument("--serial", required=True, help="指定 ADB 设备序列号")
+    ep.add_argument("--package", required=True, help="开发包的应用 ID")
+    ep.add_argument("--channel", default="agentbridge", help="应用私有通道名")
+    ep.add_argument("--session", required=True, help="status 返回的 eventSession")
+    ep.add_argument("--after-sequence", type=int, default=0, help="只接收此序号之后的事件")
+    ep.add_argument("--type", choices=("state", "step", "response"), help="事件类型")
+    ep.add_argument("--state", help="要求的游戏状态")
+    ep.add_argument("--login-state", help="要求的登录状态")
+    ep.add_argument("--target", help="要求的路线步骤")
+
     sub.add_parser("actions", help="列出 Unity 侧已注册的 action")
 
     sp = sub.add_parser("send", help="发一条指令")
     sp.add_argument("action")
     sp.add_argument("--arg", action="append", default=[], metavar="k=v")
+    sp.add_argument("--args-file", help="从 JSON 文件读取动作参数，--arg 可覆盖同名字段")
     # SUPPRESS：不给就沿用全局 --timeout，不要用 None 覆盖掉
     sp.add_argument("--timeout", type=float, default=argparse.SUPPRESS)
     sp.add_argument("--no-guard", action="store_true",
                     help="跳过编译守卫（默认：编译失败时拒绝发送，避免拿到旧程序集的假结果）")
+
+    chain = sub.add_parser("chain", help="提交反射调用链并等待完成")
+    chain.add_argument("file", help="包含 steps 数组的 JSON 文件")
+    chain.add_argument("--timeout", type=float, default=90.0, help="等待上限秒数")
 
     cp = sub.add_parser("compile", help="等 Unity 编译结束并报结果；编译失败时退出码非 0")
     cp.add_argument("--timeout", type=float, default=180.0, help="等待上限秒数，默认 180")
@@ -1224,6 +1344,11 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
     JSON_OUT = bool(getattr(args, "json", False))
+
+    if args.cmd == "device":
+        return cmd_device(args)
+    if args.cmd == "device-wait":
+        return cmd_device_wait(args)
 
     handler, needs_project = COMMANDS.get(args.cmd, (None, False))
 

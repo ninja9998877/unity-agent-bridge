@@ -1,0 +1,6 @@
+<linker>
+  <assembly fullname="UnityEngine.CoreModule">
+    <type fullname="UnityEngine.Application" preserve="all" />
+    <type fullname="UnityEngine.Time" preserve="all" />
+  </assembly>
+</linker>

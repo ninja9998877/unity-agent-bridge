@@ -137,6 +137,5 @@ Open editor → reproduce with AgentBridge  ← when you need actual scene state
 
 - Scripts live under `Assets/Editor/` → **editor-only compilation, never shipped in a build**
 - Command/result files live in `Temp/` → not under version control
-- **There is no generic "invoke any method" endpoint.** Every capability must be explicitly
-  implemented in an actions file — a deliberate choice: auditable, reusable, reviewable
+- Editor reflection chains can invoke methods and wait for events. Save steps and results for reuse and review.
 - `probe` is read-only. It doesn't write and doesn't call methods.

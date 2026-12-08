@@ -42,7 +42,33 @@ Instead of shipping a pile of pre-built APIs, the agent — when it hits a speci
 **reads the code and adds the one action that jumps straight to that exact state.**
 One new method is one new capability, available as soon as Unity compiles.
 
-## Zero intrusion: safe to drop into a production project
+## Dispatch to a running editor or Android development player
+
+An agent can query available actions and send an entire route before reading assertions and measurements. The editor uses `actions`, `send`, and `recipe run`. Android uses USB ADB and the app's private directory with the included runtime bridge, or a project-specific adapter.
+
+```powershell
+python tools/bridge.py --project <unity-project> actions
+python tools/bridge.py --project <unity-project> recipe run <recipe-file>
+python tools/bridge.py device --serial <device> --package <debug-app-id> describe
+python tools/bridge.py --timeout 105 device --serial <device> --package <debug-app-id> --payload <plan.json> plan
+```
+
+Android commands always emit a single JSON object. `--enable` writes the private `enabled` marker, which the runtime adapter can read on startup. Set `--channel` for a project-specific channel. An adapter can expose its actions and conditions through `describe` and accept routes as JSON.
+
+The adapter claims commands from `files/<channel>/command.json`. A request is a JSON object of at most 64 KiB with a host-generated `id` and `action`. Return the same `id` and `action` plus a boolean `ok` in `files/<channel>/<id>.json`, written atomically. An adapter can expose available actions and arguments through `describe`.
+
+Agents on the same host can share a device. The CLI reserves the device by ADB serial for one call. Project runners can use `AndroidBridge.reserve()` to hold it for an entire route.
+
+An event-capable Android adapter can publish JSON to the `UnityAgentBridge` logcat tag. Include `protocol: 1`, `package`, `channel`, a per-process `session`, an increasing `sequence`, and `type`. Use `state` for state changes, `step` for route progress, and `response` with the request `id` after atomically writing its result. Keep credentials and raw logs out of events. Pass `--events` only for an adapter that implements this protocol. Existing players can continue using the file channel.
+
+```powershell
+python tools/bridge.py --timeout 100 device --adb <adb> --serial <device> --package <debug-app-id> --channel <channel> --events <action>
+python tools/bridge.py --timeout 30 device-wait --adb <adb> --serial <device> --package <debug-app-id> --channel <channel> --session <status-eventSession> --after-sequence <status-eventSequence> --type state --state <state>
+```
+
+For a longer route, subscribe with `with bridge.events() as events:`, obtain the current `status` including `eventSession` and `eventSequence`, and use `events.wait_for(...)` to match later events from that session. `bridge.send(..., event_stream=events)` wakes on the correlated response event and reads the result file once. Short-lived CLI waits rely on the device's finite log buffer. Keep a subscription open for longer workflows and establish a new session baseline after a restart.
+
+## Editor installation
 
 This is deliberate — you shouldn't have to modify production code just to debug it:
 
@@ -76,8 +102,7 @@ Compared with the two usual alternatives:
   only `EditorApplication.update`, reflection and `System.IO` — surface that hasn't moved in a decade.
 - **No version ceiling.** Nothing here is gated on a newer Unity.
 
-> This isn't meant to replace OS-level automation — on-device verification, UI feel and rendering are
-> still its turf. This tool is about **reproducing scenes inside the editor**; the two are complementary.
+> The editor bridge reproduces scenes and inspects state. Android adapters run registered actions and collect measurements on device. Screenshots and touch interactions can supplement rendering and feel checks.
 
 ---
 
@@ -349,8 +374,7 @@ Unity instance per project.
    then follow that real path. **A guessed path lands you in a wrong state — worse than not arriving.**
 3. **Anything random must accept a seed.** Otherwise the bug won't reproduce.
 4. **Return meaningful state.** Your return value is the assertion basis — far more reliable than a screenshot.
-5. **Prefer reads over writes**, and **never** add a generic "invoke any method" reflection endpoint —
-   it's unauditable and unreusable.
+5. Record reflection chain steps and results, and reuse verified game paths.
 6. **Keep project-specific actions in a separate file**, out of `BridgeActions.cs`.
 
 ## Standard workflow
@@ -466,7 +490,6 @@ The result JSON carries it too:
 
 - ❌ Bypass the real code path and force state in, just to "jump straight there" — the bug you
   reproduce won't be the real bug
-- ❌ Add a generic `invoke(type, method, args)` reflection endpoint
 - ❌ Put project-specific logic into `BridgeActions.cs`
 - ❌ Claim "it's a network/resource problem" without `frame` evidence
 - ❌ Push recipes containing credentials to a public repo
@@ -476,3 +499,36 @@ The result JSON carries it too:
 ## License
 
 [MIT](LICENSE)
+
+## Editor reflection chains and events
+
+After installing and compiling the bridge, submit a JSON chain with `chain path/to/chain.json --timeout 60`. Steps support `type`, `member`, `operation`, `parameters`, `parameterTypes`, `saveAs`, `targetRef`, and `{"ref":"name"}` arguments. Use `waitForEvent` with `name`, optional `key` and `failureName`, plus a step `timeoutSeconds`. The editor update loop advances the chain when the event arrives. Other clients can call `reflect_chain_start`, `reflect_chain_status`, and `reflect_chain_cancel` directly.
+
+Unity `scene.loaded` is recorded automatically. Projects can attach a static `Action<string,string,string>` event with `reflect_event_attach`; arguments are event name, resource key, and detail. Read events with `send reflect_events --arg after=0`. The buffer contains up to 4096 events. Jobs and object references are lost on domain reload. Concurrent requests with the same event name and key do not yet have request-level correlation. Project-specific UI and loading callbacks need instrumentation.
+
+See the Chinese README for a complete example.
+
+
+## Android runtime reflection chains
+
+Copy `unity/Assets/AgentBridge/Runtime` into the Unity project and include Newtonsoft.Json and the Android JNI module. Build a development player. The Android endpoint uses the app-private `agentbridge` channel and starts only when its `enabled` marker exists. The marker can be created through the command below; restart the player after enabling it. For hot-loaded assemblies, call `AgentBridgeRuntime.AndroidReflectionBridge.Attach()` from the game startup path after loading the assembly.
+
+```bash
+python tools/bridge.py device --serial <device> --package <debug-app-id> enable
+python tools/bridge.py --timeout 60 device --serial <device> --package <debug-app-id> --payload chain.json reflect_chain
+```
+
+The `chain.json` payload has the same `steps` format as editor chains. Each step can call, read or write a member, retain an object with `saveAs`, refer to it with `targetRef`, and wait for a value or an event. The response contains `chain.ok`, step results, and a failed step and error if applicable. Runtime code can call `ReflectionChain.Publish` or attach a static `Action<string,string,string>` event using the `attach_event` action with `type` and `eventName`. Scene load events are recorded automatically. Event history is limited to 4096 entries and refs last only for one chain. Dynamic reflection in IL2CPP builds depends on metadata and code preserved by the project.
+
+For example, the following `chain.json` reads the running application's version and frame count:
+
+```json
+{"steps":[
+  {"type":"UnityEngine.Application","member":"version","operation":"get"},
+  {"type":"UnityEngine.Time","member":"frameCount","operation":"get"}
+]}
+```
+
+Each wait step supports `timeoutSeconds`. A host timeout does not cancel a chain already running on the device, so set the host and step timeouts for the intended operation.
+
+The generic chain executor has not been validated on iOS or HarmonyOS. Their device transports are not included.

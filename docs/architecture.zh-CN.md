@@ -134,6 +134,5 @@ public static JObject Foo(int round, int seed = 0, bool hard = false, string lab
 
 - 脚本放 `Assets/Editor/` 下 → **只在编辑器编译，不会进正式包**
 - 指令/结果文件在 `Temp/` → 不进版本控制
-- **不提供通用的"执行任意方法"接口** —— 所有能力都必须在 actions 文件里显式实现，
-  这是刻意的设计：可审计、可复用、可 review
+- 编辑器提供反射调用链及事件等待，步骤和结果可保存以便复用和核对。
 - `probe` 只读，不写、不调方法

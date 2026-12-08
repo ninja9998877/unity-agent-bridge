@@ -169,18 +169,9 @@ public static JObject FakeBattle() { battle = new Battle(); ... }   // bypasses 
 State constructed by bypassing the business path **isn't a state that ever occurs in production**.
 Bugs reproduced that way are fake, and fixing them accomplishes nothing.
 
-### ✗ A generic reflection invoker
+### Reflection chains
 
-```csharp
-[BridgeAction("invoke")]                       // don't
-public static JObject Invoke(string type, string method, JArray args) { ... }
-```
-
-It looks like it can "do anything", but the real consequences are: unauditable (nobody knows
-what the agent called), unreusable (one-off calls can't be captured in a recipe), and unreviewable
-(code review can't see the intent).
-
-**Writing every capability out explicitly is the design position of this tool.**
+Use `reflect_chain_start` to submit method calls and event waits, then save the results for reuse. Stable project-specific capabilities can also be packaged as actions.
 
 ---
 

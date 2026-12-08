@@ -94,6 +94,12 @@ rc, so, se = run(['explain', 'ZB-ACT-001'])
 check('没有 json 模式时输出纯文本', not so.strip().startswith('{'), repr(so[:80]))
 check('含码与标题', 'ZB-ACT-001' in so and '找不到类型' in so, repr(so[:80]))
 
+print('\n--- Android 命令无需 Unity 工程 ---')
+rc, so, se = run(['device', '--serial', 'test-device', '--package', 'invalid', 'describe'])
+d = as_json(so)
+check('设备命令无需 --project，参数错误仍返回 JSON',
+      rc == 1 and d and d.get('ok') is False and d.get('code') == 'ZB-CLI-008', repr(d))
+
 print()
 if fails:
     print('失败 %d 项: %s' % (len(fails), ', '.join(fails)))

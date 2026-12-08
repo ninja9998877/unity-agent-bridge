@@ -159,17 +159,9 @@ public static JObject FakeBattle() { battle = new Battle(); ... }   // 绕过真
 绕过业务路径构造出来的状态，**根本不是线上会出现的状态**。
 在这种状态复现的 bug 是假的，修了也没意义。
 
-### ✗ 通用反射执行器
+### 反射调用链
 
-```csharp
-[BridgeAction("invoke")]                       // 不要
-public static JObject Invoke(string type, string method, JArray args) { ... }
-```
-
-看起来"什么都能干"，实际后果是：不可审计（没人知道 agent 调了什么）、
-不可复用（一次性的调用串不进 recipe）、不可 review（代码评审时看不出意图）。
-
-**每个能力都显式写出来**，就是这个工具的设计立场。
+可通过 `reflect_chain_start` 提交方法调用和事件等待，保存结果后复用。稳定的项目专属能力仍可封装成 action。
 
 ---
 

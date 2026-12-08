@@ -17,8 +17,7 @@ Everything you need is below. **Read it before doing anything.**
    then follow that real path. **A guessed path lands you in a wrong state — worse than not arriving at all.**
 3. **Anything random must accept a seed.** Crits, dodges, random targets — without a fixed seed the bug won't reproduce.
 4. **Return meaningful state.** Your return value is the assertion basis, and far more reliable than a screenshot.
-5. **Prefer reads over writes.** To *drive* something, add an explicit action (auditable, reusable).
-   Never add a generic "invoke any method" endpoint.
+5. **Prefer reads over writes.** Record reflection chain steps and results, and reuse verified paths.
 6. **Keep project-specific actions in a separate file**, out of `BridgeActions.cs` — that file holds
    generic capabilities and must be independently upgradable.
 
@@ -210,7 +209,6 @@ accounts, server IDs and business flows.
 
 - ❌ Bypass the real code path and force state in, just to "jump straight there" — the bug you
   reproduce won't be the real bug
-- ❌ Add a generic reflection endpoint like `invoke(type, method, args)` — unauditable, unreusable
 - ❌ Put project-specific logic into `BridgeActions.cs`
 - ❌ Claim "it's a network / resource problem" without `frame` evidence
 - ❌ Commit recipes containing accounts, passwords, internal addresses or business flows
